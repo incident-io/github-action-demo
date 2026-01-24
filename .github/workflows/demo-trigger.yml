@@ -1,0 +1,679 @@
+name: 00 Demo Trigger
+
+on:
+  workflow_dispatch:
+    inputs:
+      demo_scenario:
+        description: 'Demo scenario to trigger'
+        required: true
+        type: choice
+        options:
+          - trigger-ci-alert
+          - resolve-ci-alert
+          - deployment-failure
+          - deployment-success
+          - critical-pr
+          - data-quality-failure
+          - data-quality-success
+      pr_number:
+        description: 'PR number to resolve (only for resolve-ci-alert, leave empty to use last open PR)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  trigger-ci-alert:
+    if: inputs.demo_scenario == 'trigger-ci-alert'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate prerequisites
+        run: |
+          echo "🔍 Validating setup prerequisites..."
+          errors=0
+
+          # Check 1: INCIDENT_IO_API_KEY exists
+          if [[ -z "${{ secrets.INCIDENT_IO_API_KEY }}" ]]; then
+            echo "❌ ERROR: INCIDENT_IO_API_KEY secret not configured"
+            echo "   👉 Fix: See docs/SETUP.md Step 5"
+            errors=$((errors+1))
+          else
+            echo "✅ Found: INCIDENT_IO_API_KEY"
+          fi
+
+          # Check 2: INCIDENT_IO_ALERT_SOURCE_ID exists
+          if [[ -z "${{ secrets.INCIDENT_IO_ALERT_SOURCE_ID }}" ]]; then
+            echo "❌ ERROR: INCIDENT_IO_ALERT_SOURCE_ID secret not configured"
+            echo "   👉 Fix: See docs/SETUP.md Step 5"
+            errors=$((errors+1))
+          else
+            echo "✅ Found: INCIDENT_IO_ALERT_SOURCE_ID"
+          fi
+
+          # Check 3: PAT_TOKEN exists
+          if [[ -z "${{ secrets.PAT_TOKEN }}" ]]; then
+            echo "❌ ERROR: PAT_TOKEN secret not configured"
+            echo "   👉 Fix: See docs/SETUP.md Step 5"
+            errors=$((errors+1))
+          else
+            echo "✅ Found: PAT_TOKEN"
+          fi
+
+          # Exit if any errors found
+          if [ $errors -gt 0 ]; then
+            echo ""
+            echo "=========================================="
+            echo "❌ Validation failed with $errors error(s)"
+            echo "=========================================="
+            echo ""
+            echo "Please fix the errors above and try again."
+            exit 1
+          fi
+
+          echo ""
+          echo "✅ All prerequisites validated - proceeding with demo"
+          echo ""
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: Create branch and break code
+        id: create-pr
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          # Configure git
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Create demo branch
+          BRANCH_NAME="demo/ci-failure-$(date +%s)"
+          git checkout -b "$BRANCH_NAME"
+
+          # Break the code: change validation error status from 400 to 500
+          # This makes the test at tests/payments.test.js:21-40 fail
+          sed -i.bak 's/return res.status(400)/return res.status(500)/' src/routes/payments.js
+          rm src/routes/payments.js.bak 2>/dev/null || true
+
+          # Commit the breaking change
+          git add src/routes/payments.js
+          git commit -m "Demo: Break validation to trigger CI failure
+
+          This commit changes the validation error status code from 400 to 500,
+          which will cause existing tests to fail and trigger an alert."
+
+          # Push to remote
+          git push origin "$BRANCH_NAME"
+
+          # Create PR
+          PR_URL=$(gh pr create \
+            --title "🚨 Demo: CI Failure Alert Test" \
+            --body "**This is a demo PR to test incident.io CI failure alerting.**
+
+          This PR intentionally breaks the validation error handling to trigger a CI failure.
+
+          **What's broken:** Changed validation error status from 400 to 500
+
+          **Next steps:**
+          1. Wait for CI to fail (~30 seconds)
+          2. Check incident.io dashboard for the alert
+          3. Run this workflow again with 'resolve-ci-alert' scenario to fix and resolve the alert
+
+          This PR will remain open until you run the resolution workflow." \
+            --base main \
+            --head "$BRANCH_NAME")
+
+          echo "branch-name=$BRANCH_NAME" >> $GITHUB_OUTPUT
+          echo "pr-url=$PR_URL" >> $GITHUB_OUTPUT
+
+          # Extract PR number from URL
+          PR_NUMBER=$(echo "$PR_URL" | grep -o '[0-9]*$')
+          echo "pr-number=$PR_NUMBER" >> $GITHUB_OUTPUT
+
+          echo "✓ Demo PR created: $PR_URL"
+          echo "✓ Branch: $BRANCH_NAME"
+          echo "✓ PR #: $PR_NUMBER"
+
+      - name: Wait for CI to fail
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BRANCH_NAME="${{ steps.create-pr.outputs.branch-name }}"
+          echo "Waiting for CI to fail on branch $BRANCH_NAME..."
+
+          # Poll for up to 3 minutes
+          for i in {1..36}; do
+            RUN_STATUS=$(gh run list \
+              --workflow=ci.yml \
+              --branch="$BRANCH_NAME" \
+              --limit=1 \
+              --json status,conclusion \
+              --jq '.[0] | "\(.status)|\(.conclusion)"')
+
+            STATUS=$(echo "$RUN_STATUS" | cut -d'|' -f1)
+            CONCLUSION=$(echo "$RUN_STATUS" | cut -d'|' -f2)
+
+            echo "Run status: $STATUS, conclusion: $CONCLUSION"
+
+            if [ "$STATUS" = "completed" ] && [ "$CONCLUSION" = "failure" ]; then
+              echo "✓ CI failed as expected"
+              break
+            fi
+
+            if [ $i -eq 36 ]; then
+              echo "⚠ Timeout waiting for CI to fail"
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          # Wait for alert to fire
+          echo "Waiting 15 seconds for alert to trigger in incident.io..."
+          sleep 15
+
+      - name: Summary
+        run: |
+          echo "========================================="
+          echo "Demo Alert Triggered Successfully"
+          echo "========================================="
+          echo ""
+          echo "PR: ${{ steps.create-pr.outputs.pr-url }}"
+          echo "PR Number: ${{ steps.create-pr.outputs.pr-number }}"
+          echo "Branch: ${{ steps.create-pr.outputs.branch-name }}"
+          echo ""
+          echo "✓ CI has failed"
+          echo "✓ Alert should be visible in incident.io"
+          echo ""
+          echo "Next steps:"
+          echo "1. Check your incident.io dashboard for the alert"
+          echo "2. Run this workflow with 'resolve-ci-alert' scenario and PR #${{ steps.create-pr.outputs.pr-number }}"
+          echo ""
+
+  resolve-ci-alert:
+    if: inputs.demo_scenario == 'resolve-ci-alert'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate prerequisites
+        run: |
+          echo "🔍 Validating setup prerequisites..."
+          errors=0
+
+          # Check 1: INCIDENT_IO_API_KEY exists
+          if [[ -z "${{ secrets.INCIDENT_IO_API_KEY }}" ]]; then
+            echo "❌ ERROR: INCIDENT_IO_API_KEY secret not configured"
+            echo "   👉 Fix: See docs/SETUP.md Step 5"
+            errors=$((errors+1))
+          else
+            echo "✅ Found: INCIDENT_IO_API_KEY"
+          fi
+
+          # Check 2: INCIDENT_IO_ALERT_SOURCE_ID exists
+          if [[ -z "${{ secrets.INCIDENT_IO_ALERT_SOURCE_ID }}" ]]; then
+            echo "❌ ERROR: INCIDENT_IO_ALERT_SOURCE_ID secret not configured"
+            echo "   👉 Fix: See docs/SETUP.md Step 5"
+            errors=$((errors+1))
+          else
+            echo "✅ Found: INCIDENT_IO_ALERT_SOURCE_ID"
+          fi
+
+          # Check 3: PAT_TOKEN exists
+          if [[ -z "${{ secrets.PAT_TOKEN }}" ]]; then
+            echo "❌ ERROR: PAT_TOKEN secret not configured"
+            echo "   👉 Fix: See docs/SETUP.md Step 5"
+            errors=$((errors+1))
+          else
+            echo "✅ Found: PAT_TOKEN"
+          fi
+
+          # Exit if any errors found
+          if [ $errors -gt 0 ]; then
+            echo ""
+            echo "=========================================="
+            echo "❌ Validation failed with $errors error(s)"
+            echo "=========================================="
+            echo ""
+            echo "Please fix the errors above and try again."
+            exit 1
+          fi
+
+          echo ""
+          echo "✅ All prerequisites validated - proceeding with demo"
+          echo ""
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: Determine PR number
+        id: determine-pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "${{ inputs.pr_number }}" ]; then
+            PR_NUMBER="${{ inputs.pr_number }}"
+            echo "Using provided PR number: $PR_NUMBER"
+          else
+            # Get the most recent open PR
+            PR_NUMBER=$(gh pr list --limit 1 --json number --jq '.[0].number')
+            if [ -z "$PR_NUMBER" ]; then
+              echo "Error: No open PRs found and no PR number provided"
+              exit 1
+            fi
+            echo "Using most recent open PR: #$PR_NUMBER"
+          fi
+          echo "pr-number=$PR_NUMBER" >> $GITHUB_OUTPUT
+
+      - name: Get PR branch
+        id: get-branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR_NUMBER="${{ steps.determine-pr.outputs.pr-number }}"
+
+          # Get branch name from PR
+          BRANCH_NAME=$(gh pr view "$PR_NUMBER" --json headRefName --jq '.headRefName')
+
+          if [ -z "$BRANCH_NAME" ]; then
+            echo "Error: Could not find PR #$PR_NUMBER"
+            exit 1
+          fi
+
+          echo "branch-name=$BRANCH_NAME" >> $GITHUB_OUTPUT
+          echo "Found PR #$PR_NUMBER on branch: $BRANCH_NAME"
+
+      - name: Push fix
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          BRANCH_NAME="${{ steps.get-branch.outputs.branch-name }}"
+
+          # Configure git
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Fetch and checkout the branch
+          git fetch origin "$BRANCH_NAME"
+          git checkout "$BRANCH_NAME"
+
+          # Fix the code: revert status back to 400
+          sed -i.bak 's/return res.status(500)/return res.status(400)/' src/routes/payments.js
+          rm src/routes/payments.js.bak 2>/dev/null || true
+
+          # Commit the fix
+          git add src/routes/payments.js
+          git commit -m "Demo: Fix validation status code to resolve CI
+
+          This commit reverts the validation error status back to 400,
+          which will make tests pass and trigger automatic alert resolution."
+
+          # Push the fix
+          git push origin "$BRANCH_NAME"
+
+          echo "✓ Fix pushed to $BRANCH_NAME"
+          echo "✓ CI will run and pass, triggering alert resolution"
+
+      - name: Wait for CI to pass
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BRANCH_NAME="${{ steps.get-branch.outputs.branch-name }}"
+          echo "Waiting for CI to pass on branch $BRANCH_NAME..."
+
+          # Give GitHub a moment to start the new run
+          sleep 10
+
+          # Poll for up to 3 minutes
+          for i in {1..36}; do
+            RUN_STATUS=$(gh run list \
+              --workflow=ci.yml \
+              --branch="$BRANCH_NAME" \
+              --limit=1 \
+              --json status,conclusion \
+              --jq '.[0] | "\(.status)|\(.conclusion)"')
+
+            STATUS=$(echo "$RUN_STATUS" | cut -d'|' -f1)
+            CONCLUSION=$(echo "$RUN_STATUS" | cut -d'|' -f2)
+
+            echo "Run status: $STATUS, conclusion: $CONCLUSION"
+
+            if [ "$STATUS" = "completed" ] && [ "$CONCLUSION" = "success" ]; then
+              echo "✓ CI passed as expected"
+              break
+            fi
+
+            if [ $i -eq 36 ]; then
+              echo "⚠ Timeout waiting for CI to pass"
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          # Wait for alert resolution
+          echo "Waiting 15 seconds for alert to resolve in incident.io..."
+          sleep 15
+
+      - name: Cleanup
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR_NUMBER="${{ steps.determine-pr.outputs.pr-number }}"
+          BRANCH_NAME="${{ steps.get-branch.outputs.branch-name }}"
+
+          # Close the PR
+          gh pr close "$PR_NUMBER" --comment "✓ Demo completed - alert resolved. Cleaning up." || true
+
+          # Delete the branch
+          git push origin --delete "$BRANCH_NAME" || true
+
+          echo "✓ Cleanup complete"
+
+      - name: Summary
+        run: |
+          echo "========================================="
+          echo "Demo Alert Resolved Successfully"
+          echo "========================================="
+          echo ""
+          echo "PR #${{ steps.determine-pr.outputs.pr-number }} fixed and closed"
+          echo "Branch ${{ steps.get-branch.outputs.branch-name }} deleted"
+          echo ""
+          echo "✓ CI has passed"
+          echo "✓ Alert should be resolved in incident.io"
+          echo ""
+          echo "Demo complete!"
+          echo ""
+
+  trigger-deployment-failure:
+    if: inputs.demo_scenario == 'deployment-failure'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate prerequisites
+        run: |
+          if [[ -z "${{ secrets.INCIDENT_IO_API_KEY }}" ]] || [[ -z "${{ secrets.INCIDENT_IO_ALERT_SOURCE_ID }}" ]]; then
+            echo "❌ ERROR: Required secrets not configured"
+            echo "   👉 Fix: docs/SETUP.md Step 4"
+            exit 1
+          fi
+          echo "✅ Prerequisites validated"
+
+      - name: Trigger deployment failure
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'deployment.yml',
+              ref: 'main',
+              inputs: {
+                environment: 'production',
+                deployment_outcome: 'failure'
+              }
+            });
+            console.log('✓ Deployment failure demo triggered');
+
+  trigger-deployment-success:
+    if: inputs.demo_scenario == 'deployment-success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate prerequisites
+        run: |
+          if [[ -z "${{ secrets.INCIDENT_IO_API_KEY }}" ]] || [[ -z "${{ secrets.INCIDENT_IO_ALERT_SOURCE_ID }}" ]]; then
+            echo "❌ ERROR: Required secrets not configured"
+            echo "   👉 Fix: docs/SETUP.md Step 4"
+            exit 1
+          fi
+          echo "✅ Prerequisites validated"
+
+      - name: Trigger deployment success
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'deployment.yml',
+              ref: 'main',
+              inputs: {
+                environment: 'production',
+                deployment_outcome: 'success'
+              }
+            });
+            console.log('✓ Deployment success demo triggered');
+
+  trigger-data-quality-failure:
+    if: inputs.demo_scenario == 'data-quality-failure'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate prerequisites
+        run: |
+          if [[ -z "${{ secrets.INCIDENT_IO_API_KEY }}" ]] || [[ -z "${{ secrets.INCIDENT_IO_ALERT_SOURCE_ID }}" ]]; then
+            echo "❌ ERROR: Required secrets not configured"
+            echo "   👉 Fix: docs/SETUP.md Step 4"
+            exit 1
+          fi
+          echo "✅ Prerequisites validated"
+
+      - name: Trigger data quality failure
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'custom-health-check.yml',
+              ref: 'main',
+              inputs: { check_outcome: 'failure' }
+            });
+            console.log('✓ Data quality failure demo triggered');
+
+  trigger-data-quality-success:
+    if: inputs.demo_scenario == 'data-quality-success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate prerequisites
+        run: |
+          if [[ -z "${{ secrets.INCIDENT_IO_API_KEY }}" ]] || [[ -z "${{ secrets.INCIDENT_IO_ALERT_SOURCE_ID }}" ]]; then
+            echo "❌ ERROR: Required secrets not configured"
+            echo "   👉 Fix: docs/SETUP.md Step 4"
+            exit 1
+          fi
+          echo "✅ Prerequisites validated"
+
+      - name: Trigger data quality success
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'custom-health-check.yml',
+              ref: 'main',
+              inputs: { check_outcome: 'success' }
+            });
+            console.log('✓ Data quality success demo triggered');
+
+  trigger-critical-pr:
+    if: inputs.demo_scenario == 'critical-pr'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate prerequisites
+        run: |
+          echo "🔍 Validating setup prerequisites..."
+          errors=0
+
+          # Check 1: INCIDENT_IO_API_KEY exists
+          if [[ -z "${{ secrets.INCIDENT_IO_API_KEY }}" ]]; then
+            echo "❌ ERROR: INCIDENT_IO_API_KEY secret not configured"
+            echo "   👉 Fix: See docs/SETUP.md Step 5"
+            errors=$((errors+1))
+          else
+            echo "✅ Found: INCIDENT_IO_API_KEY"
+          fi
+
+          # Check 2: INCIDENT_IO_ALERT_SOURCE_ID exists
+          if [[ -z "${{ secrets.INCIDENT_IO_ALERT_SOURCE_ID }}" ]]; then
+            echo "❌ ERROR: INCIDENT_IO_ALERT_SOURCE_ID secret not configured"
+            echo "   👉 Fix: See docs/SETUP.md Step 5"
+            errors=$((errors+1))
+          else
+            echo "✅ Found: INCIDENT_IO_ALERT_SOURCE_ID"
+          fi
+
+          # Check 3: PAT_TOKEN exists
+          if [[ -z "${{ secrets.PAT_TOKEN }}" ]]; then
+            echo "❌ ERROR: PAT_TOKEN secret not configured"
+            echo "   👉 Fix: See docs/SETUP.md Step 5"
+            errors=$((errors+1))
+          else
+            echo "✅ Found: PAT_TOKEN"
+          fi
+
+          # Exit if any errors found
+          if [ $errors -gt 0 ]; then
+            echo ""
+            echo "=========================================="
+            echo "❌ Validation failed with $errors error(s)"
+            echo "=========================================="
+            echo ""
+            echo "Please fix the errors above and try again."
+            exit 1
+          fi
+
+          echo ""
+          echo "✅ All prerequisites validated - proceeding with demo"
+          echo ""
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: Create critical PR
+        id: create-pr
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          # Configure git
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Create demo branch
+          BRANCH_NAME="demo/critical-pr-$(date +%s)"
+          git checkout -b "$BRANCH_NAME"
+
+          # Make a trivial change (e.g., add a comment to demonstrate urgency)
+          echo "# Critical hotfix timestamp: $(date)" >> README.md
+
+          # Commit the change
+          git add README.md
+          git commit -m "Hotfix: Critical payment processing issue
+
+          This is a critical hotfix that needs immediate review.
+          Addresses a production issue affecting payment processing."
+
+          # Push to remote
+          git push origin "$BRANCH_NAME"
+
+          # Create PR with critical label
+          PR_URL=$(gh pr create \
+            --title "🚨 Hotfix: Critical Payment Processing Fix" \
+            --body "**This is a demo PR to test incident.io critical PR alerting.**
+
+          This PR contains a critical hotfix that requires immediate review.
+
+          **What's included:**
+          - Emergency fix for payment processing issue
+          - High priority for production stability
+
+          **Impact:** Production payment system
+          **Required review SLA:** 1 hour
+
+          This is a demo PR - it will remain open for demonstration purposes.
+          You can safely close it when done testing." \
+            --base main \
+            --head "$BRANCH_NAME" \
+            --label "critical")
+
+          echo "branch-name=$BRANCH_NAME" >> $GITHUB_OUTPUT
+          echo "pr-url=$PR_URL" >> $GITHUB_OUTPUT
+
+          # Extract PR number from URL
+          PR_NUMBER=$(echo "$PR_URL" | grep -o '[0-9]*$')
+          echo "pr-number=$PR_NUMBER" >> $GITHUB_OUTPUT
+
+          echo "✓ Critical PR created: $PR_URL"
+          echo "✓ Branch: $BRANCH_NAME"
+          echo "✓ PR #: $PR_NUMBER"
+          echo "✓ Label: critical"
+
+      - name: Wait for alert
+        run: |
+          echo "Waiting 10 seconds for alert to trigger in incident.io..."
+          sleep 10
+
+      - name: Summary
+        run: |
+          echo "========================================="
+          echo "Critical PR Alert Triggered"
+          echo "========================================="
+          echo ""
+          echo "PR: ${{ steps.create-pr.outputs.pr-url }}"
+          echo "PR Number: ${{ steps.create-pr.outputs.pr-number }}"
+          echo "Branch: ${{ steps.create-pr.outputs.branch-name }}"
+          echo "Label: critical"
+          echo ""
+          echo "✓ PR created with 'critical' label"
+          echo "✓ Alert should be visible in incident.io"
+          echo ""
+          echo "Next steps:"
+          echo "1. Check your incident.io dashboard for the critical PR alert"
+          echo "2. Review the alert details and metadata"
+          echo "3. Close the PR when done testing: gh pr close ${{ steps.create-pr.outputs.pr-number }}"
+          echo ""
+
+  summary:
+    needs: [trigger-ci-alert, trigger-deployment-failure, trigger-deployment-success, trigger-data-quality-failure, trigger-data-quality-success, trigger-critical-pr]
+    if: inputs.demo_scenario != 'resolve-ci-alert'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Demo Summary
+        run: |
+          echo "========================================="
+          echo "Demo Triggers Complete"
+          echo "========================================="
+          echo ""
+          echo "Scenario: ${{ inputs.demo_scenario }}"
+          echo ""
+          echo "Check your incident.io dashboard for alerts!"
+          echo ""
+          echo "Alerts should appear within 30-60 seconds."
+          echo ""
+          echo "Workflow triggered:"
+          if [ "${{ inputs.demo_scenario }}" = "trigger-ci-alert" ]; then
+            echo "  ✓ CI Alert"
+          fi
+          if [ "${{ inputs.demo_scenario }}" = "deployment-failure" ]; then
+            echo "  ✓ Deployment Failure"
+          fi
+          if [ "${{ inputs.demo_scenario }}" = "deployment-success" ]; then
+            echo "  ✓ Deployment Success"
+          fi
+          if [ "${{ inputs.demo_scenario }}" = "data-quality-failure" ]; then
+            echo "  ✓ Data Quality Failure"
+          fi
+          if [ "${{ inputs.demo_scenario }}" = "data-quality-success" ]; then
+            echo "  ✓ Data Quality Success"
+          fi
+          if [ "${{ inputs.demo_scenario }}" = "critical-pr" ]; then
+            echo "  ✓ Critical PR"
+          fi
+          echo ""
